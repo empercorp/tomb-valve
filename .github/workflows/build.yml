@@ -81,7 +81,9 @@ jobs:
 
       - name: Configure CMake
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          # Visual Studio is a multi-config generator, so CMAKE_BUILD_TYPE is unused
+          # and CMake warns about it. The Release config is selected at build time.
+          cmake -B build
 
       - name: Build VST3
         run: |
