@@ -1,0 +1,129 @@
+name: Build Tomb. Valve (macOS AU/VST3 + Windows VST3)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run DSP Smoke Test (Clang C++20)
+        run: |
+          clang++ -std=c++20 -O2 -Wall -Wextra -Werror tests/dsp_smoke_test.cpp -o dsp_smoke_test
+          ./dsp_smoke_test
+          rm -f dsp_smoke_test
+
+      - name: Configure CMake (Universal arm64 + x86_64)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+
+      - name: Build AU and VST3
+        run: |
+          cmake --build build --config Release --target TombValve_AU TombValve_VST3 -j4
+
+      - name: Install AU locally and run auval
+        run: |
+          AU_SRC="build/TombValve_artefacts/Release/AU/Tomb. Valve.component"
+          VST3_SRC="build/TombValve_artefacts/Release/VST3/Tomb. Valve.vst3"
+          test -d "$AU_SRC"
+          test -d "$VST3_SRC"
+          # Apple Silicon will not map an unsigned Mach-O. An ad-hoc signature is
+          # enough for auval on the runner and for the packaged universal binaries.
+          codesign --force --deep --sign - "$AU_SRC"
+          codesign --force --deep --sign - "$VST3_SRC"
+          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
+          rm -rf "$HOME/Library/Audio/Plug-Ins/Components/Tomb. Valve.component"
+          cp -R "$AU_SRC" "$HOME/Library/Audio/Plug-Ins/Components/"
+          codesign --force --deep --sign - "$HOME/Library/Audio/Plug-Ins/Components/Tomb. Valve.component"
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 2
+          auval -v aufx TVlv EmpC
+
+      - name: Package macOS AU + VST3
+        run: |
+          mkdir -p dist/TombValve-macOS
+          cp -R "build/TombValve_artefacts/Release/AU/Tomb. Valve.component" dist/TombValve-macOS/
+          cp -R "build/TombValve_artefacts/Release/VST3/Tomb. Valve.vst3" dist/TombValve-macOS/
+          cp README.md dist/TombValve-macOS/
+          ditto -c -k --sequesterRsrc --keepParent dist/TombValve-macOS TombValve-macOS.zip
+          ls -lh TombValve-macOS.zip
+
+      - name: Upload macOS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TombValve-macOS
+          path: TombValve-macOS.zip
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Run DSP Smoke Test (MSVC C++20)
+        shell: cmd
+        run: |
+          cl /std:c++20 /O2 /W4 /WX /EHsc tests/dsp_smoke_test.cpp /Fe:dsp_smoke_test.exe
+          dsp_smoke_test.exe
+          del /Q dsp_smoke_test.exe dsp_smoke_test.obj
+
+      - name: Configure CMake
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build VST3
+        run: |
+          cmake --build build --config Release --target TombValve_VST3 --parallel
+
+      - name: Package Windows VST3
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/TombValve-Windows | Out-Null
+          Copy-Item -Recurse "build/TombValve_artefacts/Release/VST3/Tomb. Valve.vst3" dist/TombValve-Windows/
+          Copy-Item README.md dist/TombValve-Windows/
+          Compress-Archive -Path dist/TombValve-Windows -DestinationPath TombValve-Windows.zip -Force
+          Get-Item TombValve-Windows.zip
+
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TombValve-Windows
+          path: TombValve-Windows.zip
+
+  publish-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [ build-macos, build-windows ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: TombValve-macOS
+          path: release-assets
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: TombValve-Windows
+          path: release-assets
+
+      - name: Publish latest build release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete latest --yes 2>/dev/null || true
+          gh release create latest release-assets/TombValve-macOS.zip release-assets/TombValve-Windows.zip \
+            --title "Tomb. Valve — Latest Build" \
+            --notes "macOS Universal (AU + VST3) and Windows (VST3) builds of Tomb. Valve by Emperess Corp."
